@@ -6,12 +6,18 @@ Chick shows the unread count and oldest unread age for a Claude or Codex convers
 
 ## Install from local checkouts
 
-Use the companion Coura checkout for this split. Install Coura first and install Chick in the same Python environment.
+Choose a clean companion Coura checkout at the intended commit and record that commit. Use a fresh Python environment with setuptools and wheel already available. Install both packages from your local checkouts.
 
 ```text
-python -m pip install --no-deps --no-build-isolation PATH_TO_COURA
-python -m pip install --no-deps --no-build-isolation PATH_TO_CHICK
+git -C "PATH_TO_COURA" status --short
+git -C "PATH_TO_COURA" rev-parse HEAD
+python -m pip install --no-index --no-deps --no-build-isolation "PATH_TO_COURA"
+python -m pip install --no-index --no-deps --no-build-isolation "PATH_TO_CHICK"
+python -c "import courier; print(courier.__file__)"
+python "PATH_TO_CHICK/tests/check_attention.py"
 ```
+
+Chick uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs. Choose the companion build by its commit, since a version label alone can refer to an older build without those APIs. The test uses temporary mailboxes and checks the installed Coura dependency without opening a Claude or Codex conversation.
 
 ## Use the Coura profile
 
