@@ -231,7 +231,7 @@ class InboxAttentionTest(unittest.TestCase):
         from courier import Address, Inbox
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.inbox = Inbox(self.root)
         self.target = Address(*CLAUDE.split(":", 1))
 
