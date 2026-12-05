@@ -4,20 +4,27 @@
 
 Chick shows the unread count and oldest unread age for a Claude or Codex conversation. It can also offer one short notice at a supported `PostToolUse` event so the recipient can read the inbox at a suitable point. Coura stores, delivers, and acknowledges the letters.
 
-## Install from local checkouts
+## Install
 
-Choose a clean companion Coura checkout at the intended commit and record that commit. Use a fresh Python environment with setuptools and wheel already available. Install both packages from your local checkouts.
+In a fresh Python environment with Git available, run this from a Chick checkout.
 
 ```text
-git -C "PATH_TO_COURA" status --short
-git -C "PATH_TO_COURA" rev-parse HEAD
-python -m pip install --no-index --no-deps --no-build-isolation "PATH_TO_COURA"
-python -m pip install --no-index --no-deps --no-build-isolation "PATH_TO_CHICK"
-python -c "import courier; print(courier.__file__)"
-python "PATH_TO_CHICK/tests/check_attention.py"
+python -m pip install .
 ```
 
-Chick uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs. Choose the companion build by its commit, since a version label alone can refer to an older build without those APIs. The test uses temporary mailboxes and checks the installed Coura dependency without opening a Claude or Codex conversation.
+Chick pins Coura 0.2.0 to commit `80192f7f278a918f6e9fcb083bad193a2e5fe713`. It uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs.
+
+## Verify with local source
+
+Point `CHICK_COURA_SOURCE` at a clean Coura checkout of that exact commit. These checks use temporary mailboxes and need no installation or running Claude or Codex client.
+
+```sh
+git -C "PATH_TO_COURA" status --short
+git -C "PATH_TO_COURA" rev-parse HEAD
+CHICK_COURA_SOURCE="PATH_TO_COURA" python -B -X utf8 tests/check_attention.py
+```
+
+In PowerShell, set `$env:CHICK_COURA_SOURCE = 'PATH_TO_COURA'` before running the same Python command.
 
 ## Use the Coura profile
 
@@ -35,3 +42,4 @@ The [attention guide](docs/attention.md) covers the metadata reader, hook setup,
 
 - [Coura](https://github.com/petronushowcore-mx/notification-courier) delivers messages and small payloads between sessions.
 - [Meta-Coura](https://github.com/petronushowcore-mx/meta-coura) receives signed delegated requests and verifies them against the receiver's registration.
+- [Zanuda](https://github.com/petronushowcore-mx/coura-zanuda) publishes addressed snapshots and offers a portable observation policy.
