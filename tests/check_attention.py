@@ -1,4 +1,4 @@
-"""Offline coverage for the shared Coura attention contract."""
+"""Offline attention checks against installed Coura or CHICK_COURA_SOURCE."""
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
@@ -15,8 +15,23 @@ from unittest.mock import patch
 CHICK_ROOT = Path(__file__).resolve().parents[1]
 CHICK_CLI = CHICK_ROOT / "chick.py"
 sys.path.insert(0, str(CHICK_ROOT))
+
+core_source = os.environ.get("CHICK_COURA_SOURCE")
+expected_core = None
+if core_source is not None:
+    checkout = Path(core_source).resolve()
+    expected_core = checkout / "courier.py"
+    if not core_source.strip() or not expected_core.is_file():
+        raise SystemExit("CHICK_COURA_SOURCE must name a checkout containing courier.py")
+    sys.path.insert(0, str(checkout))
+
+import courier
 from coura_attention import (VIEW_SCHEMA, confirm_notice, hook_notice, read_status,
                              reserve_notice, run_cli)
+
+COURA_CLI = Path(courier.__file__).resolve()
+if expected_core is not None and COURA_CLI != expected_core.resolve():
+    raise SystemExit("Imported courier.py from outside CHICK_COURA_SOURCE")
 
 
 CODEX = "codex:11111111-1111-4111-8111-111111111111"
@@ -36,6 +51,19 @@ def status(recipient, *ids):
 
 def event(recipient, name="PostToolUse"):
     return {"hook_event_name": name, "session_id": recipient.split(":", 1)[1]}
+
+
+def cli_command(entry, *args):
+    # Give the child the exact same source without a PYTHONPATH override.
+    bootstrap = (
+        "import runpy, sys\n"
+        "core, chick, entry, *args = sys.argv[1:]\n"
+        "sys.path[:0] = [core, chick]\n"
+        "sys.argv = [entry, *args]\n"
+        "runpy.run_path(entry, run_name='__main__')\n"
+    )
+    return [sys.executable, "-I", "-B", "-X", "utf8", "-c", bootstrap,
+            str(COURA_CLI.parent), str(CHICK_ROOT), str(entry), *args]
 
 
 class AttentionTest(unittest.TestCase):
@@ -297,7 +325,7 @@ class InboxAttentionTest(unittest.TestCase):
         self.assertEqual(self.inbox.read_batch(self.target), [a])
 
     def test_codex_file_mailbox_cli_keeps_a_sleeping_letter_unread(self):
-        from courier import Address, Courier, __file__ as core_cli
+        from courier import Address, Courier
         identity = CODEX.split(":", 1)[1]
         config = self.root / "coura.json"
         config.write_text(json.dumps({"state_dir": "mail", "codex_mailbox": True,
@@ -305,9 +333,9 @@ class InboxAttentionTest(unittest.TestCase):
                                                                   "id": identity}}}),
                           encoding="utf-8")
         def call(*args, payload=None):
-            cli = CHICK_CLI if args[0] == "attention" else core_cli
+            cli = CHICK_CLI if args[0] == "attention" else COURA_CLI
             result = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", str(cli), "--config", str(config), *args],
+                cli_command(cli, "--config", str(config), *args),
                 input=payload, capture_output=True, text=True, encoding="utf-8", timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -849,10 +877,8 @@ class InboxAttentionTest(unittest.TestCase):
             "recipients": {"reader": {"client": "claude", "id": self.target.identity}},
         }), encoding="utf-8")
         self.inbox(self.target, "direct CLI letter", lambda: None)
-        command = [
-            sys.executable, "-B", str(CHICK_CLI),
-            "--config", str(config), "attention", "reader", "--hook",
-        ]
+        command = cli_command(CHICK_CLI, "--config", str(config),
+                              "attention", "reader", "--hook")
 
         def invoke():
             return subprocess.run(command, input=json.dumps(event(CLAUDE)), text=True,
