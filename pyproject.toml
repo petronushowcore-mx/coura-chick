@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coura-chick"
+version = "0.1.0"
+description = "Unread mail status and attention notices for Coura mailboxes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+authors = [{name = "MxBv"}]
+dependencies = ["coura>=0.1.1"]
+
+[project.scripts]
+chick = "chick:main"
+
+[tool.setuptools]
+py-modules = ["chick", "coura_attention", "coura_attention_window"]
