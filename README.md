@@ -12,7 +12,7 @@ In a fresh Python environment with Git available, run this from a Chick checkout
 python -m pip install .
 ```
 
-Chick pins Coura 0.2.0 to commit `80192f7f278a918f6e9fcb083bad193a2e5fe713`. It uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs.
+Chick pins Coura 0.2.0 to commit `f14fa8b028b31ddfddca7707d6370143c84799b6`. It uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs.
 
 ## Verify with local source
 
