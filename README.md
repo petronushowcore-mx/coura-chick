@@ -4,12 +4,15 @@
 
 Chick shows the unread count and oldest unread age for a Claude or Codex conversation. It can also offer one short notice at a supported `PostToolUse` event so the recipient can read the inbox at a suitable point. Coura stores, delivers, and acknowledges the letters.
 
+**New in 0.2.0** — [Acknowledge Codex mail](#acknowledge-codex-mail) with exact letter IDs. Chick reports the read receipt and the queue outcome separately.
+
 ## Install
 
-In a fresh Python environment with Git available, run this from a Chick checkout.
+In a fresh Python 3.10 or later environment with Git available, run these commands from a Chick checkout or the unpacked source directory.
 
 ```text
 python -m pip install .
+python -m pip show coura-chick
 ```
 
 Chick pins Coura 0.2.0 to commit `f14fa8b028b31ddfddca7707d6370143c84799b6`. It uses Coura's `Inbox.owns`, `Inbox.attention_rows` and `Inbox.attention_snapshot` APIs.
@@ -40,7 +43,14 @@ The [attention guide](docs/attention.md) covers the metadata reader, hook setup,
 
 ## Acknowledge Codex mail
 
-After reading an exact prefix of a Coura file inbox, use `chick --config CONFIG ack RECIPIENT --read ID1 ID2`. The command acknowledges those letters and reports the native queue outcome separately. Removal requires a host with original placement receipts and an atomic pending-only hold. The standalone command leaves native items in place.
+Read the Coura file inbox for a Codex recipient. Starting with the oldest unread letter, pass the IDs you have read in order.
+
+```text
+coura --config CONFIG inbox-read RECIPIENT
+chick --config CONFIG ack RECIPIENT --read ID1 ID2
+```
+
+Check both `ack` and `items` in the JSON response. A durable read receipt can accompany exit code 2 if the queue owner is unavailable. The standalone command leaves native items in place. Removal requires a host with original placement receipts and an atomic hold on the pending revision.
 
 See [Codex notice retirement](docs/retirement.md) for the batch mailbox interface, recovery and offline checks. The [queue owner guide](docs/owner.md) explains how a compatible host can observe read receipts automatically. Installing Chick alone does not enable automatic removal in Codex Desktop.
 
