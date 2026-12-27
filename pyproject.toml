@@ -16,4 +16,4 @@ dependencies = ["coura @ git+https://github.com/petronushowcore-mx/notification-
 chick = "chick:main"
 
 [tool.setuptools]
-py-modules = ["chick", "coura_attention", "coura_attention_window"]
+py-modules = ["chick", "chick_owner", "chick_retire", "coura_attention", "coura_attention_window"]

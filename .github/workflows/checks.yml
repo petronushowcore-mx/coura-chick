@@ -27,6 +27,6 @@ jobs:
       - name: Install Chick and its pinned Coura dependency
         shell: bash
         run: python -m pip install .
-      - name: Check inbox attention
+      - name: Check inbox attention, notice retirement and owner reply routing
         shell: bash
-        run: python -B -X utf8 tests/check_attention.py
+        run: python -B -X utf8 tests/check_all.py
