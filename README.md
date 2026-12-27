@@ -38,6 +38,12 @@ Use `--reader READER.json` when the selected address uses an existing external m
 
 The [attention guide](docs/attention.md) covers the metadata reader, hook setup, and mailbox commands. [Release notes](docs/attention-release-notes.md) describe the behavior carried into this checkout.
 
+## Acknowledge Codex mail
+
+After reading an exact prefix of a Coura file inbox, use `chick --config CONFIG ack RECIPIENT --read ID1 ID2`. The command acknowledges those letters and reports the native queue outcome separately. Removal requires a host with original placement receipts and an atomic pending-only hold. The standalone command leaves native items in place.
+
+See [Codex notice retirement](docs/retirement.md) for the batch mailbox interface, recovery and offline checks. The [queue owner guide](docs/owner.md) explains how a compatible host can observe read receipts automatically. Installing Chick alone does not enable automatic removal in Codex Desktop.
+
 ## Family
 
 - [Coura](https://github.com/petronushowcore-mx/notification-courier) delivers messages and small payloads between sessions.
