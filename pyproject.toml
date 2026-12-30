@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coura-chick"
-version = "0.2.0"
-description = "Unread mail status, attention notices and read receipts for Coura mailboxes"
+version = "0.3.0"
+description = "Coura mailbox notices, read receipts and optional Windows wake for Codex Desktop"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}
@@ -16,4 +16,4 @@ dependencies = ["coura @ git+https://github.com/petronushowcore-mx/notification-
 chick = "chick:main"
 
 [tool.setuptools]
-py-modules = ["chick", "chick_owner", "chick_retire", "coura_attention", "coura_attention_window"]
+py-modules = ["chick", "chick_delivery", "chick_owner", "chick_retire", "chick_startup", "chick_wake", "coura_attention", "coura_attention_window"]

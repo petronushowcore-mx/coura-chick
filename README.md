@@ -4,7 +4,7 @@
 
 Chick shows the unread count and oldest unread age for a Claude or Codex conversation. It can also offer one short notice at a supported `PostToolUse` event so the recipient can read the inbox at a suitable point. Coura stores, delivers, and acknowledges the letters.
 
-**New in 0.2.0** — [Acknowledge Codex mail](#acknowledge-codex-mail) with exact letter IDs. Chick reports the read receipt and the queue outcome separately.
+**New in 0.3.0** — [Open queued Codex conversations on Windows](docs/wake.md) after a minute without keyboard or mouse input. This optional listener can switch tabs. It waits for local mail events without scheduled model calls.
 
 ## Install
 
@@ -24,7 +24,7 @@ Point `CHICK_COURA_SOURCE` at a clean Coura checkout of that exact commit. These
 ```sh
 git -C "PATH_TO_COURA" status --short
 git -C "PATH_TO_COURA" rev-parse HEAD
-CHICK_COURA_SOURCE="PATH_TO_COURA" python -B -X utf8 tests/check_attention.py
+CHICK_COURA_SOURCE="PATH_TO_COURA" python -B -X utf8 tests/check_all.py
 ```
 
 In PowerShell, set `$env:CHICK_COURA_SOURCE = 'PATH_TO_COURA'` before running the same Python command.
@@ -40,6 +40,17 @@ chick --config CONFIG attention RECIPIENT --hook
 Use `--reader READER.json` when the selected address uses an existing external mailbox. The optional window needs Tk and a graphical display. A recipient can confirm an expected-reply offer with `--shown TOKEN`. This records confirmation of the offer. Use `coura --config CONFIG inbox-read RECIPIENT` and `inbox-ack RECIPIENT --read ID` to read and acknowledge an exact letter.
 
 The [attention guide](docs/attention.md) covers the metadata reader, hook setup, and mailbox commands. [Release notes](docs/attention-release-notes.md) describe the behavior carried into this checkout.
+
+## Wake Codex Desktop on Windows
+
+Use the Coura profile that sends directly to the Codex queue. Check pending candidates before starting the listener.
+
+```text
+chick --config CONFIG wake check
+chick --config CONFIG wake watch
+```
+
+Chick asks Windows to open a matching conversation only if the queued message is unchanged, the last turn has finished and the user has been idle for at least 60 seconds. Opening can start a queued turn. File-only deliveries stay in the inbox. See the [Windows guide](docs/wake.md) for opt-in sign-in startup, stop controls and limitations.
 
 ## Acknowledge Codex mail
 

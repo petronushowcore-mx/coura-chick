@@ -13,6 +13,9 @@ if __name__ == "__main__":
         ("check_attention.py",),
         ("check_retire.py",),
         ("check_owner_bridge.py", "RoutingTests"),
+        ("check_delivery.py",),
+        ("check_startup.py",),
+        ("check_wake.py",),
     ):
         print(test, *selection, flush=True)
         subprocess.run([sys.executable, "-B", "-X", "utf8", "tests/" + test, "-f", *selection],

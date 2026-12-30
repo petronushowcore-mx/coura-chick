@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 from coura_attention import run_cli
@@ -22,11 +23,19 @@ def main(argv=None, *, owner=None):
     ack = commands.add_parser("ack", help="Acknowledge exact Codex inbox IDs and check their native notice")
     ack.add_argument("recipient")
     ack.add_argument("--read", nargs="+", required=True, metavar="ID")
+    wake = commands.add_parser("wake", help="Open a queued Codex conversation after a minute of Windows idle time")
+    wake.add_argument("action", choices=("check", "watch", "stop", "resume", "install", "uninstall"))
     args = parser.parse_args(argv)
 
     try:
         if not callable(getattr(Inbox, "attention_snapshot", None)):
             raise Refused("Chick needs the Coura file-inbox attention API")
+        if args.command == "wake":
+            from chick_wake import run
+            result = run(Path(args.config).absolute(), args.action)
+            if sys.stdout is not None:
+                print(json.dumps(result, ensure_ascii=True), flush=True)
+            return 0
         courier = Courier.from_config(args.config)
         target = courier.resolve(args.recipient)
         if args.command == "ack":
@@ -38,7 +47,8 @@ def main(argv=None, *, owner=None):
         return run_cli(courier, target, args, sys.stdin.buffer, sys.stdout, sys.stderr)
     except (Refused, OSError, ValueError, TypeError) as error:
         report = {"status": "REFUSED", "detail": failure_detail(error)}
-        print(json.dumps(report, ensure_ascii=True), file=sys.stderr, flush=True)
+        if sys.stderr is not None:
+            print(json.dumps(report, ensure_ascii=True), file=sys.stderr, flush=True)
         return 1
 
 
