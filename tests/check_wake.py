@@ -181,6 +181,18 @@ class WakeTests(unittest.TestCase):
         w.activate(self.host, self.root, self.event, idle=lambda: 60000, launch=launch)
         self.assertEqual(len(self.links), 1)
 
+    def test_busy_arrival(self):
+        job = w.Listener(self.host, self.root, idle=lambda: 60000, launch=self.links.append)
+        with patch.object(w.time, "monotonic", return_value=1) as clock:
+            with courier.file_lock(self.journal):
+                self.assertEqual(job.tick(), 1)
+            self.assertFalse(self.claim.exists())
+            clock.return_value += 1
+            self.assertEqual(job.tick(), 12)
+            clock.return_value += 12
+            job.tick()
+            self.assertEqual(self.links, ["codex://threads/" + self.t])
+
     def test_busy_recheck(self):
         job = w.Listener(self.host, self.root, idle=lambda: 60000, launch=self.links.append)
         with patch.object(w.time, "monotonic", return_value=1) as clock:

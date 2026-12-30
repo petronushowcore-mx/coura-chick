@@ -33,6 +33,7 @@ WAKE = [
     ("journal_released_before_shell", '(launch or shell_open)("codex://threads/" + event.thread)',
      'with recheck(courier, event):\n            (launch or shell_open)("codex://threads/" + event.thread)'),
     ("busy_recheck", "self.todo[key] = event, now + 5", "self.todo[key] = event, now + 60"),
+    ("busy_arrival", "self.rescan = now + 1", "self.rescan = now + 60"),
     ("profile_changed", "if profile:\n            profile()", "if False:\n            profile()"),
     ("uninstall_missing_config", "return uninstall(config)", "return {}"),
     ("shell_timeout", 'raise Hold("open_unknown") from error', 'return'),

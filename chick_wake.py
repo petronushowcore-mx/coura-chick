@@ -334,6 +334,13 @@ class Listener:
         self.changed = sig
         try:
             events = placements(self.courier)
+        except JournalBusy as error:
+            # A write notification may arrive just before the sender unlocks.
+            # The unlock itself does not change the journal's fingerprint.
+            if self.rescan is None:
+                record(self.root, "scan_deferred", error=type(error).__name__)
+            self.rescan = now + 1
+            return
         except UNKNOWN as error:
             record(self.root, "scan_failed", error=type(error).__name__)
             self.rescan = now + 60
