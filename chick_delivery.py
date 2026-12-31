@@ -29,6 +29,7 @@ class Delivery:
     letter: str
     text_sha256: str
     placed: float
+    sender: str = ""
 
 
 _BASE = {"client", "id", "key", "sender", "attempt", "attempted_body_sha256"}
@@ -69,7 +70,8 @@ def _bound(request, result):
     final = fields | _RECEIPT
     if "observer_body" in result:
         final.add("observer_body")
-    if (result.keys() != final or result["held_status"] is not None
+    if (result.keys() != final or not isinstance(result["detail"], str)
+            or result["held_status"] is not None
             or result["read"] != "UNMEASURED"):
         return False
     for field in fields - {"ts", "status", "logical"}:
@@ -78,25 +80,34 @@ def _bound(request, result):
     attempt, digest = result["attempt"], result["attempted_body_sha256"]
     if not re.fullmatch("[0-9a-f]{32}", attempt) or not re.fullmatch("[0-9a-f]{64}", digest):
         return False
-    if request is None:
-        return True
-    return (request.keys() == fields and request["status"] == "REQUESTED"
-            and ("logical" not in request or _logical(request["logical"]))
-            and all(request[k] == result[k] for k in fields - {"ts", "status"})
-            and _time(request["ts"]) <= _time(result["ts"]))
+    if request is not None and (request.keys() != fields or request["status"] != "REQUESTED"
+                                or ("logical" in request and not _logical(request["logical"]))
+                                or any(request[k] != result[k] for k in fields - {"ts", "status"})):
+        return False
+    try:
+        finished = _time(result["ts"])
+        return request is None or _time(request["ts"]) <= finished
+    except (TypeError, ValueError):
+        return False
 
 
 def _not_started(prior, attempts):
-    # A queue command can fail before reservation or at process creation.
-    # Only the latter writes REQUESTED first. Neither form may carry an item.
-    if len(prior) not in (1, 2):
-        return False
-    refusal = prior[-1]
-    request = prior[0] if len(prior) == 2 else None
-    return (_bound(request, refusal) and refusal["status"] == "REFUSED"
-            and refusal["dispatch"] == "NOT_STARTED" and refusal["queue_item_id"] is None
-            and refusal["recipient_id"] is None and "observer_body" not in refusal
-            and attempts[refusal["attempt"]] == len(prior))
+    # Coura serializes sends per address and key. Each failure is either a
+    # standalone refusal or one reservation immediately followed by its refusal.
+    # The global count also catches reuse of an attempt outside this group.
+    request = None
+    for refusal in prior:
+        if request is None and refusal.get("status") == "REQUESTED":
+            request = refusal
+            continue
+        width = 1 if request is None else 2
+        if not (_bound(request, refusal) and refusal["status"] == "REFUSED"
+                and refusal["dispatch"] == "NOT_STARTED" and refusal["queue_item_id"] is None
+                and refusal["recipient_id"] is None and "observer_body" not in refusal
+                and attempts[refusal["attempt"]] == width):
+            return False
+        request = None
+    return request is None
 
 
 def _pair(request, result):
@@ -109,7 +120,7 @@ def _pair(request, result):
         if not isinstance(body, str) or sha256(body.encode("utf-8")).hexdigest() != digest:
             return None
     placed = _time(result["ts"])
-    return Delivery(result["id"], result["queue_item_id"], attempt, digest, placed)
+    return Delivery(result["id"], result["queue_item_id"], attempt, digest, placed, result["sender"])
 
 
 def _matches(stream, pending):
@@ -136,7 +147,7 @@ def _matches(stream, pending):
         item = rows[-1].get("queue_item_id")
         if ((item, thread) in pending and items[item] == 1
                 and attempts[rows[-1].get("attempt")] == 2
-                and (len(rows) == 2 or _not_started(rows[:-2], attempts))):
+                and _not_started(rows[:-2], attempts)):
             event = _pair(*rows[-2:])
             if event is not None:
                 events.append(event)

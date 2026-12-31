@@ -9,8 +9,25 @@ ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = sys.platform == "win32"
 
 WAKE = [
+    ('wake_after_deadline', 'if key in self.deadlines and now >= self.deadlines[key]:', 'if False:'),
+    ('replaced_claim', 'need(claim.read_bytes() == expected, "claim_changed")', 'pass'),
+    ('journal_stat_error', 'self.rescan = now + 60', 'self.rescan = now + 90'),
+    ('racing_claim', 'raise Hold("already_attempted") from None', 'return'),
+    ('claim_commit_order', 'os.fsync(f.fileno())', 'pass'),
+    ('handler_recovery', 'need(handler == "registered", handler)', 'pass'),
+    ('temp_second_item', '"queue_changed", "active_or_interrupted"', '"active_or_interrupted"'),
+    ('transient_database', 'isinstance(err, (sqlite3.OperationalError, OSError))', 'isinstance(err, OSError)'),
+    ('retry_is_bounded', 'now + RETRY_WINDOW', 'now + 1200'),
+    ('retry_respects_new_turn', '"active_or_interrupted", "rollout_changed"', '"rollout_changed"'),
+    ('recheck_on_retry', 'isinstance(err, (sqlite3.OperationalError, OSError))', 'isinstance(err, sqlite3.OperationalError)'),
+    ('event_rotation', 'log.replace(root / "events.jsonl.1")', 'log.replace(root / "events.jsonl.1")\n                (root / "events.jsonl.2").touch()'),
+    ('scan_diagnostics', 'scan, events = "journal_busy", []', 'scan, events = "ok", []'),
+    ('clock_delta', 'abs(delta) <= 120000', 'abs(delta) < 120000'),
+    ('sender_filter', 'need(senders is None or event.sender in senders, "sender_filtered")\n    details', 'need(True, "sender_filtered")\n    details'),
+    ('filter_change', 'action != "stop" and sender_filter(config) != senders', 'False'),
+    ('unknown_payload_fields', 'set(message) == {"client_id", "content"}', 'set(message) >= {"client_id", "content"}'),
     ("shell_handoff", "done.set_result(os.startfile(uri))", "done.set_result(None)"),
-    ("exact_once", 'raise Hold("already_attempted") from None', 'pass'),
+    ('exact_once', 'if fingerprint(claim) is not None:\n        raise Hold("already_attempted")', 'if fingerprint(claim) is not None:\n        return'),
     ("full_minute", "IDLE_MS = 60_000", "IDLE_MS = 59_999"),
     ("late_input", 'available(root)\n        need(idle() >= IDLE_MS, "user_busy")', 'available(root)'),
     ("active", '"task_started", "turn_aborted"', '"turn_aborted"'),
@@ -21,18 +38,18 @@ WAKE = [
     ("archived", "archived=0 AND archived_at", "archived_at"),
     ("wrong_profile", "re.fullmatch(name, path.name) and path.is_absolute()", "path.is_absolute()"),
     ("second_item", "len(rows) == 1 and rows[0][0] == item", "rows[0][0] == item"),
-    ("foreign_thread_untouched", 'client, created, path, sig = inspect(event)',
-     'if len(pending()) > 1:\n        return\n    client, created, path, sig = inspect(event)'),
+    ("foreign_thread_untouched", 'client, created, path, sig = inspect(event, details)',
+     'if len(pending()) > 1:\n            return\n        client, created, path, sig = inspect(event, details)'),
     ("changed_text", "== event.text_sha256", "!= ''"),
     ("attachment", "len(content) == 1", "len(content) >= 1"),
     ("revision", "created == updated", "True"),
     ("dispatch_race", "need(exact_item(event) == (client, created)", "need(True"),
     ("turn_race", "and fingerprint(path) == sig, \"rollout_changed\")\n            if", ", \"rollout_changed\")\n            if"),
     ("edit_race", "exact_item(event) == (client, created)", "exact_item(event)[1] == created"),
-    ("pause_race", "profile()\n        available(root)", "profile()"),
+    ("pause_race", 'available(root)\n        need(idle() >= IDLE_MS, "user_busy")', 'need(idle() >= IDLE_MS, "user_busy")'),
     ("journal_released_before_shell", '(launch or shell_open)("codex://threads/" + event.thread)',
      'with recheck(courier, event):\n            (launch or shell_open)("codex://threads/" + event.thread)'),
-    ("busy_recheck", "self.todo[key] = event, now + 5", "self.todo[key] = event, now + 60"),
+    ("busy_recheck", "interval=5", "interval=60"),
     ("busy_arrival", "self.rescan = now + 1", "self.rescan = now + 60"),
     ("profile_changed", "if profile:\n            profile()", "if False:\n            profile()"),
     ("uninstall_missing_config", "return uninstall(config)", "return {}"),
@@ -47,9 +64,13 @@ if WINDOWS:
     WAKE.append(("windows_notification_and_rearm", "return ix\n", "return None\n"))
 
 DELIVERY = [
+    ('multiple_no_start_attempts', 'for refusal in prior:', 'if len(prior) > 2:\n        return False\n    for refusal in prior:'),
+    ('bad_attempt_inside_mixed_history', 'refusal["status"] == "REFUSED"', 'refusal["status"] in ("REFUSED", "OUTCOME_UNKNOWN")'),
+    ('history_is_local_but_attempt_ids_are_global', 'attempts[refusal["attempt"]] == width', 'attempts[refusal["attempt"]] >= width'),
+    ('sender_is_bound_to_the_successful_pair', 'attempt, digest, placed, result["sender"])', 'attempt, digest, placed)'),
     ('direct_task_labels', 'fields.add("logical")', 'fields.add("task_id")'),
     ('unverified_task_labels_and_host_facts', 'return _send_options_from_args(args) == {"logical": metadata}', 'return bool(metadata)'),
-    ('no_start_before_real_receipt', 'if len(prior) not in (1, 2):', 'if len(prior) != 2:'),
+    ('no_start_before_real_receipt', 'width = 1 if request is None else 2', 'width = 2'),
     ('prior_unknown_refusal_and_item_are_held', ' and refusal["queue_item_id"] is None', ''),
     ('only_contention_is_retryable', 'raise JournalBusy("Coura journal busy")', 'raise ValueError("Coura journal busy")'),
     ('exact_native_notice_and_lock_lifetime', 'yield events', 'locks.close()\n        yield events'),
@@ -66,6 +87,11 @@ DELIVERY = [
 ]
 
 STARTUP = [
+    ('profile_alias', 'config = Path(config).absolute()', 'config = Path(config).resolve()'),
+    ('handler_packaged_or_delegated', 'for field in (21, 18, 2):', 'for field in (18, 2):'),
+    ('handler_executable_and_recovery', 'for field in (21, 18, 2):', 'for field in (21, 18):'),
+    ('handler_missing_requires_absence', '0x80070483, 0x80070002, 0x80070003', '0x80070483, 0x80070002'),
+    ('handler_uncertain_query', 'code == 0 and value.value.strip()', 'code == 0 and value.value'),
     ('round_trip_and_exact_arguments', 'str(config), "wake", "watch"]', 'str(config), "wake", "check"]'),
     ('foreign_shortcut_is_never_opened_by_shell', 'if not any(spec["description"].encode(enc) in data for enc in ("utf-16le", "ascii")):', 'if not data:'),
     ('different_profile_and_edited_arguments', '_verify(staged, spec, create=False)', 'pass'),
@@ -76,6 +102,7 @@ STARTUP = [
 ]
 if WINDOWS:
     STARTUP.extend([
+        ('absent_shortcut_rejects_invalid_handle', 'if handle == wintypes.HANDLE(-1).value:', 'if not handle:'),
         ('windows_shortcut_in_temporary_folder', 'ole = ctypes.WinDLL("ole32")',
          'if create:\n        path.write_text(str(spec), encoding="utf-8")\n        return\n    ole = ctypes.WinDLL("ole32")'),
         ('changed_bytes_prevent_handle_deletion', 'if stream.read(_LIMIT + 1) != expected:', 'if not stream.read(_LIMIT + 1):'),

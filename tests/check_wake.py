@@ -26,7 +26,8 @@ class WakeTests(unittest.TestCase):
         self.root.mkdir(parents=True)
         self.q = home / "queue_1.sqlite"
         self.db = home / "state_5.sqlite"
-        for guard in (patch.object(w, "home", return_value=home),
+        for guard in (patch.object(w, "handler_status", return_value="registered", create=True),
+                      patch.object(w, "home", return_value=home),
                       patch.object(w.os, "startfile", create=True, side_effect=AssertionError("real UI"))):
             guard.start()
             self.addCleanup(guard.stop)
@@ -80,6 +81,250 @@ class WakeTests(unittest.TestCase):
             self.go(idle)
         self.assertFalse(self.links)
         self.assertFalse(self.claim.exists())
+
+
+    def test_claim_commit_order(self):
+        def sync(fd):
+            self.assertFalse(self.claim.exists())
+            self.assertGreater(os.fstat(fd).st_size, 0)
+        with patch.object(w.os, "fsync", side_effect=sync) as flush:
+            self.go()
+        self.assertEqual(flush.call_count, 1)
+        self.assertEqual(len(self.links), 1)
+
+    def test_failed_claim_write(self):
+        for target in ("json.dump", "os.fsync"):
+            with self.subTest(target=target), patch("chick_wake." + target, side_effect=OSError("disk")):
+                with self.assertRaises(OSError):
+                    self.go()
+                self.assertFalse(self.claim.exists())
+                self.assertFalse(self.links)
+                self.assertFalse(list(self.root.glob("*.tmp")))
+        self.go()
+        self.assertEqual(len(self.links), 1)
+
+    def test_replaced_claim(self):
+        def replace():
+            self.claim.unlink()
+            self.claim.write_bytes(b"foreign")
+        with self.assertRaisesRegex(w.Hold, "claim_changed"):
+            w.activate(self.host, self.root, self.event, idle=lambda: 60000,
+                       launch=self.links.append, profile=replace)
+        self.assertEqual(self.claim.read_bytes() if self.claim.exists() else None, b"foreign")
+        self.assertFalse(self.links)
+
+    def test_preexisting_claim(self):
+        self.claim.write_bytes(b"prior")
+        with self.assertRaisesRegex(w.Hold, "already_attempted"):
+            self.go()
+        self.assertEqual(self.claim.read_bytes(), b"prior")
+        self.assertFalse(self.links)
+
+    def test_racing_claim(self):
+        def place(*args):
+            self.claim.write_bytes(b"concurrent")
+            raise FileExistsError
+        with patch.object(w.os, "link", side_effect=place):
+            with self.assertRaisesRegex(w.Hold, "already_attempted"):
+                self.go()
+        self.assertEqual(self.claim.read_bytes(), b"concurrent")
+        self.assertFalse(self.links)
+
+    def listener(self, **kw):
+        return w.Listener(self.host, self.root, idle=lambda: 60000, launch=self.links.append, **kw)
+
+    def status(self, **kw):
+        with patch.object(w, "idle_ms", return_value=60000):
+            return w.check(self.host, self.root, **kw)
+
+    def test_handler_recovery(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            for when, state in ((12, "handler_missing"), (42, "handler_unknown")):
+                clock.return_value = when
+                with patch.object(w, "handler_status", return_value=state, create=True):
+                    self.assertEqual(job.tick(), 30)
+                    out = self.status()
+                    self.assertEqual(out["handler"], state)
+                    self.assertEqual(out["items"][0]["status"], state)
+                    self.assertFalse(self.claim.exists())
+                    self.assertFalse(self.links)
+            clock.return_value = 72
+            job.tick()
+        self.assertEqual(len(self.links), 1)
+
+    def test_temp_second_item(self):
+        self.sql(self.q, "INSERT INTO queued_items VALUES('manual',?,0,0,'{}')", self.t)
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            self.assertEqual(job.tick(), 30)
+            self.assertFalse(self.links)
+            self.sql(self.q, "DELETE FROM queued_items WHERE id='manual'")
+            clock.return_value = 42
+            job.tick()
+        self.assertEqual(len(self.links), 1)
+
+    def test_transient_database(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            with patch.object(w, "exact_item", side_effect=sqlite3.OperationalError("locked")):
+                self.assertEqual(job.tick(), 30)
+            clock.return_value = 42
+            job.tick()
+        self.assertEqual(len(self.links), 1)
+
+    def test_retry_respects_new_turn(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            self.end("task_started")
+            self.assertEqual(job.tick(), 30)
+            self.end("task_complete", at="2099-01-01T00:00:00Z")
+            clock.return_value = 42
+            self.assertIsNone(job.tick())
+        self.assertFalse(self.links)
+        self.assertEqual(self.status()["items"][0]["status"], "newer_turn")
+
+    def test_wake_after_deadline(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            with courier.file_lock(self.journal):
+                self.assertEqual(job.tick(), 5)
+            clock.return_value = 650
+            self.assertIsNone(job.tick())
+            self.assertFalse(job.todo)
+        self.assertFalse(self.links)
+
+    def test_journal_stat_error(self):
+        job = self.listener()
+        original = w.fingerprint
+        def stat(path):
+            if path == self.journal:
+                raise PermissionError
+            return original(path)
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            with patch.object(w, "fingerprint", side_effect=stat):
+                self.assertEqual(job.tick(), 60)
+            self.assertEqual(self.status()["last_scan_issue"]["status"], "scan_failed")
+            clock.return_value = 60
+            job.tick()
+            clock.return_value = 72
+            job.tick()
+        self.assertEqual(len(self.links), 1)
+
+    def test_retry_is_bounded(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock, \
+                patch.object(w, "handler_status", return_value="handler_missing", create=True):
+            job.tick()
+            clock.return_value = 12
+            self.assertEqual(job.tick(), 30)
+            clock.return_value = 612
+            self.assertIsNone(job.tick())
+            self.assertFalse(job.todo)
+        self.assertFalse(self.links)
+
+    def test_recheck_on_retry(self):
+        job = self.listener()
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            with patch.object(w.os, "fsync", side_effect=OSError("disk")):
+                self.assertEqual(job.tick(), 30)
+            self.assertFalse(self.claim.exists())
+            self.sql(self.q, "UPDATE queued_items SET updated_at_ms=updated_at_ms+1")
+            clock.return_value = 42
+            self.assertIsNone(job.tick())
+        self.assertFalse(self.links)
+
+    def test_clock_delta(self):
+        for ms in (-120001, -120000, 0, 90000, 120000, 120001):
+            stamp = int(self.event.placed * 1000) + ms
+            self.sql(self.q, "UPDATE queued_items SET created_at_ms=?, updated_at_ms=?", stamp, stamp)
+            row = self.status()["items"][0]
+            self.assertEqual(row["queue_journal_delta_ms"], ms)
+            self.assertEqual(row["status"], "eligible" if abs(ms) <= 120000 else "clock_skew")
+        self.held("clock_skew")
+        self.assertIn('"queue_journal_delta_ms": 120001', (self.root / "events.jsonl").read_text())
+
+    def test_scan_diagnostics(self):
+        with courier.file_lock(self.journal):
+            self.assertEqual(self.status()["scan"], "journal_busy")
+            self.listener().tick()
+        out = self.status()
+        self.assertEqual(out["scan"], "ok")
+        self.assertEqual(out["last_scan_issue"]["status"], "scan_deferred")
+        self.journal.write_bytes(b"bad")
+        self.assertEqual(self.status()["scan"], "scan_failed")
+        self.listener().tick()
+        self.assertEqual(self.status()["last_scan_issue"]["status"], "scan_failed")
+
+    def test_event_rotation(self):
+        log = self.root / "events.jsonl"
+        self.claim.write_bytes(b"mine")
+        with patch.object(w, "LOG_LIMIT", 128, create=True):
+            for i in range(12):
+                w.record(self.root, "notice", index=i)
+        self.assertEqual(json.loads(log.read_bytes())["index"], 11)
+        self.assertEqual(json.loads((self.root / "events.jsonl.1").read_bytes())["index"], 10)
+        self.assertFalse((self.root / "events.jsonl.2").exists())
+        self.assertEqual(self.claim.read_bytes(), b"mine")
+
+    def test_invalid_filter_allows_stop(self):
+        sidecar = Path(str(self.config) + ".wake.json")
+        sidecar.write_bytes(b"bad")
+        with patch.object(sys, "platform", "win32"):
+            self.assertEqual(w.run(self.config, "stop")["status"], "stop_requested")
+        self.assertTrue((self.root / "STOP").is_file())
+
+    def test_sender_filter(self):
+        sidecar = Path(str(self.config) + ".wake.json")
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, CODEX_HOME=str(self.home)), \
+                patch.object(w, "idle_ms", return_value=60000):
+            for raw in ('{}', '{"wake_senders":[]}', '{"wake_senders":["a","a"]}',
+                        '{"wake_senders":null}', '{"wake_senders":[""]}', '{"wake_senders":"writer"}',
+                        '{"wake_senders":["a"],"wake_senders":["b"]}', '{"wake_senders":[42]}'):
+                sidecar.write_text(raw, encoding="utf-8")
+                with self.assertRaises((ValueError, courier.Refused)):
+                    w.run(self.config, "check")
+            sidecar.write_text('{"wake_senders":["Writer"]}', encoding="utf-8")
+            self.assertEqual(w.run(self.config, "check")["items"][0]["status"], "sender_filtered")
+            sidecar.write_text('{"wake_senders":["writer"]}', encoding="utf-8")
+            self.assertEqual(w.run(self.config, "check")["items"][0]["status"], "eligible")
+        with self.assertRaisesRegex(w.Hold, "sender_filtered"):
+            w.activate(self.host, self.root, self.event, idle=lambda: 60000,
+                       launch=self.links.append, senders=frozenset({"other"}))
+        job = self.listener(senders=frozenset({"other"}))
+        with patch.object(w.time, "monotonic", return_value=0) as clock:
+            job.tick()
+            clock.return_value = 12
+            job.tick()
+        self.assertFalse(self.links)
+        self.assertFalse(self.claim.exists())
+
+    def test_filter_change(self):
+        sidecar = Path(str(self.config) + ".wake.json")
+        def watch(host, root, path, profile, **kw):
+            sidecar.write_text('{"wake_senders":["other"]}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "profile changed"):
+                profile()
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, CODEX_HOME=str(self.home)), \
+                patch.object(w, "watch", side_effect=watch):
+            w.run(self.config, "watch")
+        self.assertFalse(self.links)
+
+    def test_unknown_payload_fields(self):
+        self.payload["UserInput"]["extra"] = "other"
+        self.sql(self.q, "UPDATE queued_items SET payload_json=?", json.dumps(self.payload))
+        self.held("client_unknown")
 
     def test_exact_once(self):
         files = [self.path, self.q, self.db, self.journal]
@@ -206,7 +451,7 @@ class WakeTests(unittest.TestCase):
             self.assertEqual(len(self.links), 1)
 
     def test_profile_changed(self):
-        def watch(host, root, path, profile):
+        def watch(host, root, path, profile, **kw):
             path.write_bytes(b"{}")
             with self.assertRaisesRegex(ValueError, "profile changed"):
                 w.activate(host, root, self.event, idle=lambda: 60000,

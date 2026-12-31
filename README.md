@@ -43,14 +43,16 @@ The [attention guide](docs/attention.md) covers the metadata reader, hook setup,
 
 ## Wake Codex Desktop on Windows
 
-Use the Coura profile that sends directly to the Codex queue. Check pending candidates before starting the listener.
+Use a Coura profile that sends directly to the Codex queue. Run `check` first to inspect the Windows URL handler, the journal scan and pending candidates. It opens no tabs.
 
 ```text
 chick --config CONFIG wake check
 chick --config CONFIG wake watch
 ```
 
-Chick asks Windows to open a matching conversation only if the queued message is unchanged, the last turn has finished and the user has been idle for at least 60 seconds. Opening can start a queued turn. File-only deliveries stay in the inbox. See the [Windows guide](docs/wake.md) for opt-in sign-in startup, stop controls and limitations.
+`watch` also checks messages already waiting. Chick asks Windows to open a conversation only when a single unchanged message matches a Coura receipt, the last turn had finished by the time the message was queued and the user has been idle for at least 60 seconds. Opening a tab can start a queued turn and use your model allowance. File-only deliveries stay in the inbox.
+
+To limit which sender labels can trigger an opening, put `wake_senders` in a separate `CONFIG.wake.json` file. Labels are case-sensitive and do not authenticate the sender. The [Windows guide](docs/wake.md) covers the filter, temporary retries, sign-in startup and how to stop the listener.
 
 ## Acknowledge Codex mail
 

@@ -30,3 +30,8 @@ jobs:
       - name: Check inbox attention, notice retirement, owner routing and Desktop wake
         shell: bash
         run: python -B -X utf8 tests/check_all.py
+      - name: Check that the wake tests catch deliberate changes
+        if: matrix.python == '3.12' && (matrix.os == 'windows-latest' || matrix.os == 'ubuntu-latest')
+        timeout-minutes: 10
+        shell: bash
+        run: python -B -X utf8 tests/break_chick_wake.py

@@ -7,10 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import time
+import tempfile
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from hashlib import sha256
@@ -19,11 +21,18 @@ from datetime import datetime, timezone
 
 from courier import Courier, ID, Refused, try_file_lock, unique_object
 from chick_delivery import JournalBusy, deliveries, recheck
+from chick_startup import _delete_verified, handler_status
 
 
 IDLE_MS = 60_000
 GRACE = 12
 COOLDOWN = 60
+LOG_LIMIT = 1024 * 1024
+RETRY_INTERVAL = 30
+RETRY_WINDOW = 600
+TEMPORARY = {"queue_changed", "active_or_interrupted", "rollout_changed", "compressed_changed",
+             "turn_unknown", "incomplete_tail", "compressed_unknown", "empty_rollout",
+             "handler_missing", "handler_unknown", "rollout_missing"}
 UNKNOWN = (ValueError, KeyError, TypeError, OSError, AttributeError, sqlite3.Error,
            IndexError, OverflowError, RecursionError, Refused)
 
@@ -67,13 +76,17 @@ def placements(courier):
     return deliveries(courier, pending())
 
 
-def exact_item(event):
+def exact_item(event, diagnostics=None):
     thread, item = event.thread, event.item
     rows = read_db(home() / "queue_1.sqlite", "SELECT id, created_at_ms, updated_at_ms, payload_json "
                    "FROM queued_items WHERE thread_id=?", (thread,))
     need(len(rows) == 1 and rows[0][0] == item, "queue_changed")
     _, created, updated, raw = rows[0]
-    need(type(created) is int and created == updated and abs(created / 1000 - event.placed) <= 120, "revision_changed")
+    need(type(created) is int and type(updated) is int and created == updated, "revision_changed")
+    delta = created - round(event.placed * 1000)
+    if diagnostics is not None:
+        diagnostics["queue_journal_delta_ms"] = delta
+    need(abs(delta) <= 120000, "clock_skew")
     payload = json.loads(raw, object_pairs_hook=unique_object)
     need(set(payload) == {"UserInput"}, "input_changed")
     message = payload["UserInput"]
@@ -165,9 +178,9 @@ def finished(path, placed):
     raise Hold("turn_unknown")
 
 
-def inspect(event):
+def inspect(event, diagnostics=None):
     need(ID.fullmatch(event.thread) and ID.fullmatch(event.item), "bad_id")
-    client, created = exact_item(event)
+    client, created = exact_item(event, diagnostics)
     path = rollout(event.thread)
     sig = fingerprint(path)
     finished(path, created / 1000)
@@ -192,8 +205,41 @@ def record(root, status, event=None, **extra):
     row = {"time": utc(), "status": status, **extra}
     if event:
         row.update(thread=event.thread, item=event.item, attempt=event.letter)
-    with (root / "events.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row) + "\n")
+    log = root / "events.jsonl"
+    data = (json.dumps(row) + "\n").encode("utf-8")
+    try:
+        try:
+            if log.stat().st_size + len(data) > LOG_LIMIT:
+                log.replace(root / "events.jsonl.1")
+        except FileNotFoundError:
+            pass
+        with log.open("ab") as f:
+            f.write(data)
+    except OSError:
+        # Diagnostics must not interrupt another delivery or change a claim.
+        if sys.stderr is not None:
+            print("Chick could not write the wake log", file=sys.stderr)
+
+
+def last_scan_issue(root):
+    for name in ("events.jsonl", "events.jsonl.1"):
+        try:
+            with (root / name).open("rb") as f:
+                offset = max(0, f.seek(0, os.SEEK_END) - LOG_LIMIT)
+                f.seek(offset)
+                if offset:
+                    f.readline(LOG_LIMIT)
+                lines = f.read(LOG_LIMIT).splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict) and row.get("status") in ("scan_deferred", "scan_failed"):
+                return {k: row[k] for k in ("time", "status", "error") if isinstance(row.get(k), str)}
+    return None
 
 
 def available(root):
@@ -217,36 +263,76 @@ def shell_open(uri):
         raise Hold("open_unknown") from error
 
 
-def activate(courier, root, event, *, idle=idle_ms, launch=None, profile=None):
-    """Persist one claim. A lost shell reply cannot authorize a second call."""
-    available(root)
-    client, created, path, sig = inspect(event)
-    need(idle() >= IDLE_MS, "user_busy")
-    with recheck(courier, event):
-        claim = root / (event.item + ".once")
+def publish_claim(claim, client, event):
+    """Expose the no-retry marker only after a complete, flushed write."""
+    if fingerprint(claim) is not None:
+        raise Hold("already_attempted")
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=claim.parent,
+                                       suffix=".tmp", delete=False)
+    try:
+        with temp as f:
+            json.dump(dict(time=utc(), client=client, thread=event.thread, owner=secrets.token_hex(16)), f)
+            f.flush()
+            os.fsync(f.fileno())
+        expected = Path(temp.name).read_bytes()
         try:
-            with claim.open("x", encoding="utf-8") as f:
-                json.dump(dict(time=utc(), client=client, thread=event.thread), f)
-                f.flush()
-                os.fsync(f.fileno())
+            os.link(temp.name, claim)
+            return expected
         except FileExistsError:
             raise Hold("already_attempted") from None
+    finally:
+        try:
+            Path(temp.name).unlink(missing_ok=True)
+        except OSError:
+            record(claim.parent, "temporary_cleanup_failed", event)
+
+
+def release_claim(claim, expected, event):
+    """Only before handoff. On Windows compare and delete under one exclusive handle."""
+    try:
+        if os.name == "nt":
+            _delete_verified(claim, expected)
+        elif claim.read_bytes() == expected:  # Portable offline fixtures only.
+            claim.unlink()
+        else:
+            raise ValueError("The claim changed")
+    except (OSError, ValueError):
+        record(claim.parent, "claim_cleanup_failed", event)
+
+
+def activate(courier, root, event, *, idle=idle_ms, launch=None, profile=None, senders=None):
+    """Persist one claim. A lost shell reply cannot authorize a second call."""
+    available(root)
+    need(senders is None or event.sender in senders, "sender_filtered")
+    details = {}
+    try:
+        client, created, path, sig = inspect(event, details)
+    finally:
+        if abs(details.get("queue_journal_delta_ms", 0)) >= 90000:
+            record(root, "clock_delta", event, **details)
+    need(idle() >= IDLE_MS, "user_busy")
+    handler = handler_status()
+    need(handler == "registered", handler)
+    with recheck(courier, event):
+        claim = root / (event.item + ".once")
+        expected = publish_claim(claim, client, event)
         try:
             need(rollout(event.thread) == path and fingerprint(path) == sig, "rollout_changed")
             if path.suffix == ".zst":
                 need(fingerprint(path.with_suffix("")) is None, "compressed_changed")
             need(exact_item(event) == (client, created), "client_changed")
         except Exception:
-            claim.unlink()  # No shell operation has been attempted.
+            release_claim(claim, expected, event)
             raise
     # Shell handlers must never hold up deliveries to other recipients.
     try:
         if profile:
             profile()
+        need(claim.read_bytes() == expected, "claim_changed")
         available(root)
         need(idle() >= IDLE_MS, "user_busy")
     except Exception:
-        claim.unlink()
+        release_claim(claim, expected, event)
         raise
     try:
         (launch or shell_open)("codex://threads/" + event.thread)
@@ -319,7 +405,9 @@ def fingerprint(path):
 
 
 class Listener:
-    def __init__(self, courier, root, idle=idle_ms, launch=None, profile=None):
+    def __init__(self, courier, root, idle=idle_ms, launch=None, profile=None, senders=None):
+        self.senders = senders
+        self.deadlines = {}
         self.profile = profile
         self.courier, self.root, self.idle, self.launch = courier, root, idle, launch
         self.todo, self.observe = {}, {}
@@ -328,11 +416,11 @@ class Listener:
         self.next_open = 0
 
     def scan(self, now):
-        sig = fingerprint(self.courier.state / "journal.jsonl")
-        if self.changed == sig and (self.rescan is None or now < self.rescan):
-            return
-        self.changed = sig
         try:
+            sig = fingerprint(self.courier.state / "journal.jsonl")
+            if self.changed == sig and (self.rescan is None or now < self.rescan):
+                return
+            self.changed = sig
             events = placements(self.courier)
         except JournalBusy as error:
             # A write notification may arrive just before the sender unlocks.
@@ -351,11 +439,27 @@ class Listener:
             key = event.item
             if fingerprint(self.root / (key + ".once")) is not None:
                 continue
+            if self.senders is not None and event.sender not in self.senders:
+                continue
             keep.add(key)
             if key not in self.todo or self.todo[key][0] != event:
+                self.deadlines.pop(key, None)
                 self.todo[key] = (event, now + GRACE)
                 record(self.root, "observed", event)
         self.todo = {k: v for k, v in self.todo.items() if k in keep}
+        self.deadlines = {k: v for k, v in self.deadlines.items() if k in keep}
+
+    def defer(self, event, now, reason, interval=RETRY_INTERVAL):
+        key = event.item
+        deadline = self.deadlines.setdefault(key, now + RETRY_WINDOW)
+        try:
+            if now >= deadline or fingerprint(self.root / (key + ".once")) is not None:
+                return False
+        except OSError:
+            return False
+        self.todo[key] = event, min(now + interval, deadline)
+        record(self.root, "deferred", event, reason=reason)
+        return True
 
     def tick(self):
         now = time.monotonic()
@@ -376,27 +480,37 @@ class Listener:
         for key, (event, due) in list(self.todo.items()):
             if now < max(due, self.next_open):
                 continue
+            if key in self.deadlines and now >= self.deadlines[key]:
+                del self.deadlines[key], self.todo[key]
+                record(self.root, "retry_expired", event)
+                continue
             try:
                 remaining = IDLE_MS - self.idle()
                 if remaining > 0:
                     self.todo[key] = event, now + max(1, remaining / 1000)
                     continue
                 client = activate(self.courier, self.root, event, idle=self.idle,
-                                  launch=self.launch, profile=self.profile)
+                                  launch=self.launch, profile=self.profile, senders=self.senders)
                 self.next_open = time.monotonic() + COOLDOWN
                 self.observe[key] = event, client, now, now + 20
             except JournalBusy:
-                self.todo[key] = event, now + 5
-                continue
+                if self.defer(event, now, "journal_busy", interval=5):
+                    continue
+                record(self.root, "held", event, reason="journal_busy")
             except Hold as why:
                 if str(why) == "user_busy":
                     self.todo[key] = event, now + 2
+                    continue
+                if str(why) in TEMPORARY and self.defer(event, now, str(why)):
                     continue
                 if str(why) in ("open_failed", "open_unknown"):
                     self.next_open = time.monotonic() + COOLDOWN
                 record(self.root, "held", event, reason=str(why))
             except UNKNOWN as err:
+                if isinstance(err, (sqlite3.OperationalError, OSError)) and self.defer(event, now, type(err).__name__):
+                    continue
                 record(self.root, "unknown", event, error=type(err).__name__)
+            self.deadlines.pop(key, None)
             del self.todo[key]
         timers = [max(due, self.next_open) for _, due in self.todo.values()]
         timers += [r[-1] for r in self.observe.values()]
@@ -405,12 +519,12 @@ class Listener:
         return max(.05, min(timers) - time.monotonic()) if timers else None
 
 
-def watch(courier, root, config, profile):
+def watch(courier, root, config, profile, *, senders=None):
     with try_file_lock(root / "instance") as acquired:
         if not acquired:
             raise ValueError("Wake listener is already running")
         with changes(list(dict.fromkeys([courier.state, root, config.parent]))) as wait:
-            listener = Listener(courier, root, profile=profile)
+            listener = Listener(courier, root, profile=profile, senders=senders)
             record(root, "listening", pid=os.getpid())
             while fingerprint(root / "STOP") is None:
                 profile()
@@ -419,25 +533,53 @@ def watch(courier, root, config, profile):
             record(root, "stopped")
 
 
-def check(courier, root):
+def check(courier, root, *, senders=None):
     rows = []
+    handler = handler_status()
+    scan = "ok"
     try:
         events = placements(courier)
-    except UNKNOWN as error:
-        raise ValueError("Cannot verify Coura and the Desktop queue") from error
+    except JournalBusy:
+        scan, events = "journal_busy", []
+    except UNKNOWN:
+        scan, events = "scan_failed", []
     for event in events:
         row = dict(thread=event.thread, item=event.item)
         try:
             available(root)
-            row["client"] = inspect(event)[0]
+            need(senders is None or event.sender in senders, "sender_filtered")
+            row["client"] = inspect(event, row)[0]
             claimed = fingerprint(root / (event.item + ".once")) is not None
-            row["status"] = "already_attempted" if claimed else "eligible"
+            if claimed:
+                row["status"] = "already_attempted"
+            else:
+                row["status"] = "eligible" if handler == "registered" else handler
         except Hold as error:
             row["status"] = str(error)
         except UNKNOWN as error:
             row["status"] = "unknown:" + type(error).__name__
         rows.append(row)
-    return dict(idle_ms=idle_ms(), stopped=fingerprint(root / "STOP") is not None, items=rows)
+    return dict(idle_ms=idle_ms(), stopped=fingerprint(root / "STOP") is not None, items=rows,
+                handler=handler, scan=scan, last_scan_issue=last_scan_issue(root))
+
+
+def sender_filter(config):
+    path = config.with_name(config.name + ".wake.json")
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError("Broken wake settings link") from None
+        return None
+    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
+    if not isinstance(data, dict) or set(data) != {"wake_senders"}:
+        raise ValueError("Expected only wake_senders in the wake settings")
+    names = data["wake_senders"]
+    if (not isinstance(names, list) or not names
+            or not all(isinstance(s, str) and s.strip() and len(s) <= 100 and "\x00" not in s for s in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("Expected a nonempty list of unique wake sender names")
+    return frozenset(names)
 
 
 def run(config, action):
@@ -448,8 +590,11 @@ def run(config, action):
         return uninstall(config)
     original = sha256(config.read_bytes()).digest()
 
+    senders = None if action == "stop" else sender_filter(config)
+
     def profile():
-        if sha256(config.read_bytes()).digest() != original:
+        if (sha256(config.read_bytes()).digest() != original
+                or (action != "stop" and sender_filter(config) != senders)):
             raise ValueError("Wake profile changed. Restart the listener")
 
     courier = Courier.from_config(config)
@@ -465,7 +610,7 @@ def run(config, action):
     if "CODEX_HOME" in os.environ and Path(os.environ["CODEX_HOME"]).resolve() != home().resolve():
         raise ValueError("Wake requires the default Codex Desktop profile")
     if action == "check":
-        return check(courier, root)
+        return check(courier, root, senders=senders)
     if action == "install":
         from chick_startup import install
         return install(config)
@@ -478,7 +623,7 @@ def run(config, action):
     if fingerprint(stop) is not None:
         raise ValueError("Wake is stopped. Run wake resume before starting")
     try:
-        watch(courier, root, config, profile)
+        watch(courier, root, config, profile, senders=senders)
     except Exception as error:
         record(root, "watch_failed", error=type(error).__name__)
         raise

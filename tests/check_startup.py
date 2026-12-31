@@ -1,5 +1,6 @@
 """Check ownership and publication in temporary directories, never at login."""
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,41 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import chick_startup as startup
+
+
+class HandlerTests(unittest.TestCase):
+    @staticmethod
+    def status(answers):
+        def query(flags, field, scheme, verb, output, size):
+            if scheme != "codex" or verb is not None or flags != (0x1540 if field == 2 else 0x1500):
+                raise AssertionError("Unexpected protocol lookup")
+            code, output.value = answers.get(field, (-2147023741, ""))  # ERROR_NO_ASSOCIATION
+            return code
+
+        with patch.object(sys, "platform", "win32"), patch.object(ctypes, "WinDLL", create=True) as dll:
+            probe = dll.return_value.AssocQueryStringW
+            probe.side_effect = query
+            return startup.handler_status()
+
+    def test_handler_packaged_or_delegated(self):
+        self.assertEqual(self.status({21: (0, "Example.Package_abc!App")}), "registered")
+        self.assertEqual(self.status({18: (0, "{11111111-1111-4111-8111-111111111111}")}), "registered")
+
+    def test_handler_executable_and_recovery(self):
+        self.assertEqual(self.status({}), "handler_missing")
+        self.assertEqual(self.status({2: (0, "Example.exe")}), "registered")
+
+    def test_handler_missing_requires_absence(self):
+        missing = {21: (0x80070002, ""), 18: (0x80070003, ""), 2: (0x80070483, "")}
+        self.assertEqual(self.status(missing), "handler_missing")
+
+    def test_handler_uncertain_query(self):
+        self.assertEqual(self.status({21: (0x80070005, "")}), "handler_unknown")
+        self.assertEqual(self.status({2: (0, " ")}), "handler_unknown")
+        self.assertEqual(self.status({18: (1, "partial")}), "handler_unknown")
+        with patch.object(sys, "platform", "win32"), patch.object(
+                ctypes, "WinDLL", create=True, side_effect=OSError("unavailable")):
+            self.assertEqual(startup.handler_status(), "handler_unknown")
 
 
 class Fixture(unittest.TestCase):
@@ -55,6 +91,15 @@ class PortableTests(Fixture):
         if path.read_bytes() != expected:
             raise ValueError("Replaced")
         path.unlink()
+
+    def test_profile_alias(self):
+        # Emulate a profile symlink without requiring Windows developer mode.
+        with patch.object(Path, "resolve", return_value=self.config):
+            alias = self.root / "alias.json"
+            alias.write_bytes(self.config.read_bytes())
+            result = startup.install(alias)
+        self.assertEqual(result["config"], str(alias))
+        self.assertIn(str(alias), json.loads(self.path.read_text(encoding="utf-8"))["arguments"])
 
     def test_round_trip_and_exact_arguments(self):
         result = startup.install(self.config)
@@ -144,6 +189,13 @@ class WindowsTests(Fixture):
         self.assertEqual(self.path.read_bytes(), data)
         self.assertEqual(startup.uninstall(self.config)["status"], "uninstalled")
         self.assertFalse(list(self.folder.iterdir()))
+
+    def test_absent_shortcut_rejects_invalid_handle(self):
+        with patch("msvcrt.open_osfhandle", side_effect=AssertionError("invalid handle used")):
+            with self.assertRaises(OSError) as exc:
+                startup._delete_verified(self.path, b"missing")
+        self.assertEqual(exc.exception.winerror, 2)
+        self.assertFalse(self.path.exists())
 
     def test_changed_bytes_prevent_handle_deletion(self):
         self.path.write_bytes(b"replacement")

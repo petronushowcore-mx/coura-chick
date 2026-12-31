@@ -15,6 +15,39 @@ _NAME = "Coura Chick.lnk"
 _LIMIT = 1024 * 1024
 
 
+def handler_status() -> str:
+    """Read the current user's codex URI association without launching its handler.
+
+    A packaged app may have an AppUserModelID or a delegated verb instead of
+    a conventional executable. Registration does not prove which app will run.
+    """
+    if sys.platform != "win32":
+        return "handler_unknown"
+    try:
+        # AssocQueryStringW maps a URI scheme without the colon. Do not repair
+        # registry entries or fall back to the generic Unknown file handler.
+        query = ctypes.WinDLL("shlwapi").AssocQueryStringW
+        query.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                          ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint)]
+        query.restype = ctypes.c_long
+        flags = 0x1000 | 0x0400 | 0x0100  # IS_PROTOCOL | INIT_IGNOREUNKNOWN | NOFIXUPS
+        absent = {0x80070483, 0x80070002, 0x80070003}  # NO_ASSOCIATION, FILE/PATH_NOT_FOUND
+        status = "handler_missing"
+        # ASSOCSTR_APPID, ASSOCSTR_DELEGATEEXECUTE, ASSOCSTR_EXECUTABLE.
+        for field in (21, 18, 2):
+            value = ctypes.create_unicode_buffer(32768)
+            length = ctypes.c_uint(len(value))
+            mode = flags | (0x0040 if field == 2 else 0)  # VERIFY executable on disk
+            code = query(mode, field, "codex", None, value, ctypes.byref(length)) & 0xffffffff
+            if code == 0 and value.value.strip():
+                return "registered"
+            if code not in absent:
+                status = "handler_unknown"
+        return status
+    except (OSError, AttributeError, ctypes.ArgumentError, ValueError):
+        return "handler_unknown"
+
+
 def _startup_folder():
     if sys.platform != "win32":
         raise ValueError("Login shortcuts require Windows")
@@ -129,7 +162,7 @@ def _delete_verified(path, expected):
         raise
     with os.fdopen(descriptor, "rb") as stream:
         if stream.read(_LIMIT + 1) != expected:
-            raise ValueError("The shortcut changed before removal")
+            raise ValueError("The file changed before removal")
         # FileDispositionInfo acts on the compared handle, even if a path changes.
         flag = ctypes.c_ubyte(1)
         if not kernel.SetFileInformationByHandle(wintypes.HANDLE(handle), 4, ctypes.byref(flag),
@@ -139,7 +172,8 @@ def _delete_verified(path, expected):
 
 def _change(config, *, remove):
     path = _startup_folder() / _NAME
-    config = Path(config).resolve()
+    # Keep the selected profile name and its adjacent wake settings together.
+    config = Path(config).absolute()
     spec = _spec(config)
     result = dict(shortcut=str(path), config=str(config))
     if not remove and not all(p.is_file() for p in (

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -45,13 +46,82 @@ class DeliveryTests(unittest.TestCase):
         data = "".join(json.dumps(row) + "\n" for row in rows)
         self.path.write_bytes(data.encode("utf-8"))
 
+    def retry_history(self, pattern):
+        """Use Coura's real runner up to process creation for every queued attempt."""
+        self.write([])
+        missing = courier.Courier(self.path.parent, self.names)
+        native = courier.Courier(self.path.parent, self.names,
+                                 queue=courier.CodexQueue([sys.executable]))
+
+        def accepted(argv, **kwargs):
+            kwargs["stdout"].write(f"Queued message {ITEM} for thread {THREAD}.".encode())
+            return SimpleNamespace(wait=lambda timeout: 0)
+
+        with patch.object(courier, "now", return_value=STAMP):
+            for kind in pattern:
+                # S fails before reservation. R fails after REQUESTED.
+                host = missing if kind == "S" else native
+                with patch.object(courier.subprocess, "Popen", side_effect=OSError("offline")) as spawn:
+                    self.assertEqual(host.send("desk", "review", "writer").status, "REFUSED")
+                    self.assertEqual(spawn.call_count, int(kind == "R"))
+            with patch.object(courier.subprocess, "Popen", side_effect=accepted) as spawn:
+                self.assertEqual(native.send("desk", "review", "writer").status, "QUEUED")
+                self.assertEqual(spawn.call_count, 1)
+        rows = list(courier.records(self.path))
+        self.assertEqual(len(rows), len(pattern) + pattern.count("R") + 2)
+        self.assertEqual(sum(r.get("dispatch") == "NOT_STARTED" for r in rows), len(pattern))
+        return rows
+
+    def test_multiple_no_start_attempts(self):
+        for pattern in ("SS", "RR", "SR", "RS", "SRRSRSSR", "RS" * 8):
+            with self.subTest(pattern=pattern):
+                rows = self.retry_history(pattern)
+                found = deliveries(self.host, PENDING)
+                self.assertEqual([event.letter for event in found], [rows[-1]["attempt"]])
+                with recheck(self.host, found[0]) as confirmed:
+                    self.assertEqual(confirmed, found[0])
+
+    def test_bad_attempt_inside_mixed_history(self):
+        first, request, refusal, last, req, done = self.retry_history("SRS")
+        for change in (dict(status="OUTCOME_UNKNOWN"), dict(dispatch="POSSIBLE"),
+                       dict(status="QUEUED", queue_item_id=OTHER), dict(recipient_id=THREAD),
+                       dict(sender="other"), dict(attempt="0" * 32), dict(held_status="REFUSED"),
+                       dict(ts="bad stamp"), dict(detail=None),
+                       dict(stage_letter_id="stage"), dict(logical={}), dict(queue_item_id=OTHER)):
+            with self.subTest(change=change):
+                self.write([first, request, dict(refusal, **change), last, req, done])
+                self.assertEqual(deliveries(self.host, PENDING), [])
+        for middle in ([request], [request, last, refusal], [request, request, refusal],
+                       [dict(request, id=OTHER), refusal], [request, dict(refusal, key="other")]):
+            self.write([first, *middle, req, done])
+            self.assertEqual(deliveries(self.host, PENDING), [])
+
+    def test_history_is_local_but_attempt_ids_are_global(self):
+        first, request, refusal, last, req, done = self.retry_history("SRS")
+        unrelated = dict(first, id=OTHER, attempt="9" * 32)
+        rows = [first, request, unrelated, refusal, last, req, done]
+        self.write(rows)
+        self.assertEqual(len(deliveries(self.host, PENDING)), 1)
+        for reused in (first, request, last, req):
+            unrelated["attempt"] = reused["attempt"]
+            self.write(rows)
+            self.assertEqual(deliveries(self.host, PENDING), [])
+
+    def test_sender_is_bound_to_the_successful_pair(self):
+        req, done = self.place()
+        event, = deliveries(self.host, PENDING)
+        self.assertEqual(event.sender, "writer")
+        self.write([dict(row, sender="other") for row in (req, done)])
+        with self.assertRaises(ValueError), recheck(self.host, event):
+            self.fail("sender changed before handoff")
+
     def test_exact_native_notice_and_lock_lifetime(self):
         request, final = self.place()
         before = self.path.read_bytes()
         body = self.calls[0][-1]
         self.assertEqual(body, "Check review from writer. Read café\nwith care.")
         event = Delivery(THREAD, ITEM, request["attempt"], sha256(body.encode()).hexdigest(),
-                         datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp())
+                         datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp(), "writer")
         self.assertNotIn("observer_body", final)
         self.assertEqual(deliveries(self.host, PENDING), [event])
         with self.assertRaises(FrozenInstanceError):
@@ -165,7 +235,7 @@ class DeliveryTests(unittest.TestCase):
         finally:
             courier._DISPATCH.reset(token)
         expected = Delivery(THREAD, ITEM, req["attempt"], done["attempted_body_sha256"],
-                            datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp())
+                            datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp(), "writer")
         self.assertEqual(deliveries(self.host, PENDING), [expected])
         for labels in (SimpleNamespace(task_id="task"), SimpleNamespace(local_task="local")):
             extra = courier._send_options_from_args(labels)
